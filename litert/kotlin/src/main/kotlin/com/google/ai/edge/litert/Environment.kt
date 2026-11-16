@@ -49,6 +49,15 @@ class Environment private constructor(handle: Long) : JniHandle(handle) {
      * @suppress
      */
     SystemGpuAcceleratorHandle(30),
+    /**
+     * Address of a native `litert::ml_drift::MlDriftCustomOpRegistry`, as a decimal string. It adds
+     * custom operators to the GPU accelerator. Experimental.
+     *
+     * The registry is a C++ object that the application creates in its own native code. That code
+     * and the GPU accelerator must be built together from source. The registry must outlive the
+     * environment and every model created from it.
+     */
+    MlDriftCustomOpRegistry(37),
   }
 
   // LINT.ThenChange(../../../../../../../../../c/litert_environment_options.h)
@@ -176,7 +185,8 @@ class Environment private constructor(handle: Long) : JniHandle(handle) {
       when (option) {
         Option.SystemRuntimeHandle,
         Option.SystemContextHandle,
-        Option.SystemGpuAcceleratorHandle -> true
+        Option.SystemGpuAcceleratorHandle,
+        Option.MlDriftCustomOpRegistry -> true
         Option.CompilerPluginLibraryDir,
         Option.DispatchLibraryDir -> false
       }
