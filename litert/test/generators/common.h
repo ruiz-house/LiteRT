@@ -21,12 +21,14 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <random>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -38,12 +40,16 @@
 #include "litert/cc/internal/litert_rng.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_layout.h"
 #include "litert/cc/litert_options.h"
 #include "litert/core/model/model.h"
+#include "litert/core/model/ops/reference_numeric_utils.h"
 #include "litert/core/model/shape_inference_types.h"
 #include "litert/core/util/flatbuffer_tools.h"
+#include "litert/core/util/tensor_layout_util.h"
+#include "litert/core/util/tensor_type_util.h"
 #include "litert/test/simple_buffer.h"
-#include "tflite/schema/schema_generated.h"
+#include "tflite/converter/schema/schema_generated.h"
 
 namespace litert::testing {
 
@@ -275,7 +281,49 @@ using FbOpTypes =
         std::bool_constant<OpCode == kLiteRtOpCodeTflPad>,
             FbOpTraits<tflite::PadOptionsT,
                        tflite::BuiltinOperator_PAD,
-                       tflite::BuiltinOptions_PadOptions>
+                       tflite::BuiltinOptions_PadOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflAddN>,
+            FbOpTraits<tflite::AddNOptionsT,
+                       tflite::BuiltinOperator_ADD_N,
+                       tflite::BuiltinOptions_AddNOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflArgMin>,
+            FbOpTraits<tflite::ArgMinOptionsT,
+                       tflite::BuiltinOperator_ARG_MIN,
+                       tflite::BuiltinOptions_ArgMinOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflArgMax>,
+            FbOpTraits<tflite::ArgMaxOptionsT,
+                       tflite::BuiltinOperator_ARG_MAX,
+                       tflite::BuiltinOptions_ArgMaxOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflMirrorPad>,
+            FbOpTraits<tflite::MirrorPadOptionsT,
+                       tflite::BuiltinOperator_MIRROR_PAD,
+                       tflite::BuiltinOptions_MirrorPadOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflSplitV>,
+            FbOpTraits<tflite::SplitVOptionsT,
+                       tflite::BuiltinOperator_SPLIT_V,
+                       tflite::BuiltinOptions_SplitVOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflStridedSlice>,
+            FbOpTraits<tflite::StridedSliceOptionsT,
+                       tflite::BuiltinOperator_STRIDED_SLICE,
+                       tflite::BuiltinOptions_StridedSliceOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflResizeBilinear>,
+            FbOpTraits<tflite::ResizeBilinearOptionsT,
+                       tflite::BuiltinOperator_RESIZE_BILINEAR,
+                       tflite::BuiltinOptions_ResizeBilinearOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflResizeNearestNeighbor>,
+            FbOpTraits<tflite::ResizeNearestNeighborOptionsT,
+                       tflite::BuiltinOperator_RESIZE_NEAREST_NEIGHBOR,
+                       tflite::BuiltinOptions_ResizeNearestNeighborOptions>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflSpaceToBatchNd>,
+            FbOpTraitsNoOptions<tflite::BuiltinOperator_SPACE_TO_BATCH_ND>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflBatchToSpaceNd>,
+            FbOpTraitsNoOptions<tflite::BuiltinOperator_BATCH_TO_SPACE_ND>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflBroadcastTo>,
+            FbOpTraitsNoOptions<tflite::BuiltinOperator_BROADCAST_TO>,
+        std::bool_constant<OpCode == kLiteRtOpCodeTflTransposeConv>,
+            FbOpTraits<tflite::TransposeConvOptionsT,
+                       tflite::BuiltinOperator_TRANSPOSE_CONV,
+                       tflite::BuiltinOptions_TransposeConvOptions>
     >;
 // clang-format on
 static_assert(FbOpTypes<kLiteRtOpCodeTflAdd>::kHasOptions);
@@ -493,6 +541,206 @@ inline void PackFromFloat(absl::Span<const float> src, absl::Span<T> dst) {
   for (size_t i = 0; i < src.size(); ++i) {
     dst[i] = static_cast<T>(src[i]);
   }
+}
+
+using ::litert::internal::AffineQuantSpec;
+using ::litert::internal::ConstTensorView;
+using ::litert::internal::DequantizeValue;
+using ::litert::internal::kIsFloatingPoint;
+using ::litert::internal::QuantizeValue;
+using ::litert::internal::QuantizeValueFromDouble;
+using ::litert::internal::TensorView;
+
+// Adapts `view` into a non-owning `TensorView<T>`. Backing storage referenced
+// by `view.data` and `view.dimensions` must outlive the returned view.
+template <typename T>
+inline TensorView<T> ToTensorView(
+    SimpleBuffer::View<T> view ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+  return TensorView<T>{view.data, view.dimensions};
+}
+
+// Adapts `view` into a non-owning `ConstTensorView`. Backing storage referenced
+// by `view.data` and `view.dimensions` must outlive the returned view.
+template <typename T>
+inline ConstTensorView<std::remove_const_t<T>> ToConstTensorView(
+    SimpleBuffer::View<T> view ABSL_ATTRIBUTE_LIFETIME_BOUND) {
+  return ConstTensorView<std::remove_const_t<T>>{view.data, view.dimensions};
+}
+
+// Validates that every dimension in `dims` is strictly positive and that the
+// total element count fits in `size_t`.
+inline Expected<size_t> ValidatePositiveShape(
+    absl::Span<const Layout::Dim> dims) {
+  static_assert(std::is_same_v<Layout::Dim, int32_t>);
+  for (Layout::Dim d : dims) {
+    if (d <= 0) {
+      return Error(kLiteRtStatusErrorInvalidArgument,
+                   "Generator shape dimensions must be positive.");
+    }
+  }
+  return litert::internal::GetNumElements(dims);
+}
+
+// Controls which operands may be broadcast to size 1 in
+// `SampleBroadcastShapes`.
+enum class BroadcastDirection {
+  // Either `lhs` or `rhs` may be set to 1 along a broadcasted dimension.
+  kBidirectional,
+  // Only `rhs` may be broadcast into `lhs` (e.g., PReLU alpha or BroadcastTo).
+  kRhsToLhs,
+};
+
+// Options controlling shape sampling in `SampleBroadcastShapes`.
+struct BroadcastShapeOptions {
+  int32_t min_dim = 1;
+  int32_t max_dim = 8;
+  double broadcast_prob = 0.35;
+  bool force_broadcast = false;
+  BroadcastDirection direction = BroadcastDirection::kBidirectional;
+};
+
+// Result of `SampleBroadcastShapes`.
+template <size_t Rank1, size_t Rank2>
+struct BroadcastShapes {
+  std::array<Layout::Dim, Rank1> lhs{};
+  std::array<Layout::Dim, Rank2> rhs{};
+  std::array<Layout::Dim, std::max(Rank1, Rank2)> output{};
+};
+
+// Samples two broadcast-compatible shapes (`lhs`, `rhs`) and their broadcasted
+// `output` shape.
+// Preconditions: `options.min_dim >= 1`, `options.min_dim <= options.max_dim`,
+// and `0.0 <= options.broadcast_prob <= 1.0`.
+template <size_t Rank1, size_t Rank2, typename Rng>
+inline BroadcastShapes<Rank1, Rank2> SampleBroadcastShapes(
+    Rng& rng, const BroadcastShapeOptions& options = {}) {
+  ABSL_CHECK_GE(options.min_dim, 1);
+  ABSL_CHECK_LE(options.min_dim, options.max_dim);
+  ABSL_CHECK_GE(options.broadcast_prob, 0.0);
+  ABSL_CHECK_LE(options.broadcast_prob, 1.0);
+
+  constexpr size_t kMaxRank = std::max(Rank1, Rank2);
+  BroadcastShapes<Rank1, Rank2> result;
+  std::uniform_int_distribution<int32_t> dim_dist(options.min_dim,
+                                                  options.max_dim);
+  std::bernoulli_distribution bcast_dist(options.broadcast_prob);
+  std::bernoulli_distribution side_dist(0.5);
+  const bool unidirectional_rhs_to_lhs =
+      options.direction == BroadcastDirection::kRhsToLhs;
+  bool has_broadcast = (Rank1 != Rank2);
+
+  for (size_t i = 0; i < kMaxRank; ++i) {
+    result.output[i] = dim_dist(rng);
+  }
+  const size_t d1 = kMaxRank - Rank1;
+  const size_t d2 = kMaxRank - Rank2;
+  for (size_t i = 0; i < kMaxRank; ++i) {
+    const bool in1 = i >= d1;
+    const bool in2 = i >= d2;
+    if (in1 && in2) {
+      if constexpr (Rank1 > 0 && Rank2 > 0) {
+        const bool must_bcast =
+            options.force_broadcast && !has_broadcast && (i + 1 == kMaxRank);
+        if (must_bcast && result.output[i] == 1 && options.max_dim >= 2) {
+          std::uniform_int_distribution<int32_t> non_unit_dist(
+              std::max(options.min_dim, 2), options.max_dim);
+          result.output[i] = non_unit_dist(rng);
+        }
+        if (must_bcast || bcast_dist(rng)) {
+          if (!unidirectional_rhs_to_lhs && side_dist(rng)) {
+            result.lhs[i - d1] = 1;
+            result.rhs[i - d2] = result.output[i];
+          } else {
+            result.lhs[i - d1] = result.output[i];
+            result.rhs[i - d2] = 1;
+          }
+          if (result.lhs[i - d1] != result.rhs[i - d2]) {
+            has_broadcast = true;
+          }
+        } else {
+          result.lhs[i - d1] = result.output[i];
+          result.rhs[i - d2] = result.output[i];
+        }
+      }
+    } else if (in1) {
+      if constexpr (Rank1 > 0) {
+        result.lhs[i - d1] = result.output[i];
+      }
+    } else if (in2) {
+      if constexpr (Rank2 > 0) {
+        result.rhs[i - d2] = unidirectional_rhs_to_lhs ? 1 : result.output[i];
+      }
+    }
+    Layout::Dim s1 = 1;
+    Layout::Dim s2 = 1;
+    if constexpr (Rank1 > 0) {
+      if (in1) {
+        s1 = result.lhs[i - d1];
+      }
+    }
+    if constexpr (Rank2 > 0) {
+      if (in2) {
+        s2 = result.rhs[i - d2];
+      }
+    }
+    result.output[i] = std::max(s1, s2);
+  }
+  return result;
+}
+
+// Returns a `ConformanceSpec` requiring exact element-by-element equality.
+inline ConformanceSpec ExactSpec() {
+  ConformanceSpec spec;
+  spec.comparator_kind = ConformanceComparatorKind::kExact;
+  return spec;
+}
+
+// Allocates a `SimpleBuffer` of element type `T` and `shape`, populated with
+// random values. For floating-point `T` (including custom 16-bit floats such as
+// `tflite::half` and `litert::tensor::bf16_t`), `[min_val, max_val]` overrides
+// non-dummy float builder bounds; for non-floating-point `T`, `min_val` and
+// `max_val` are ignored.
+template <typename T>
+inline Expected<SimpleBuffer> MakeRandomBuffer(
+    absl::Span<const Layout::Dim> shape, DefaultDevice& device,
+    const RandomTensorDataBuilder& data_builder, float min_val = -10.0f,
+    float max_val = 10.0f) {
+  RandomTensorDataBuilder b = data_builder;
+  if constexpr (kIsFloatingPoint<T>) {
+    if (!b.IsFloatDummy()) {
+      if (min_val > max_val) {
+        return Error(kLiteRtStatusErrorInvalidArgument,
+                     "Random buffer float range requires min_val <= max_val.");
+      }
+      b.SetFloatRange(min_val, max_val);
+    }
+  }
+  Expected<SimpleBuffer> buf = SimpleBuffer::Create<T>(shape);
+  if (!buf) {
+    return buf.Error();
+  }
+  if (Expected<void> status = buf->template WriteRandom<T>(b, device);
+      !status) {
+    return status.Error();
+  }
+  return buf;
+}
+
+// Convenience wrapper around `MakeRandomBuffer` that returns a single-element
+// `VarBuffers`.
+template <typename T>
+inline Expected<VarBuffers> MakeSingleRandomInput(
+    absl::Span<const Layout::Dim> shape, DefaultDevice& device,
+    const RandomTensorDataBuilder& data_builder, float min_val = -10.0f,
+    float max_val = 10.0f) {
+  VarBuffers inputs;
+  Expected<SimpleBuffer> buf =
+      MakeRandomBuffer<T>(shape, device, data_builder, min_val, max_val);
+  if (!buf) {
+    return buf.Error();
+  }
+  inputs.push_back(std::move(*buf));
+  return inputs;
 }
 
 }  // namespace litert::testing
