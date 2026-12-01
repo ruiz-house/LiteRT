@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "litert/c/options/litert_mediatek_options.h"
 
+#include <cstdint>
 #include <string>
 #include <utility>
 
@@ -352,6 +353,68 @@ TEST(LrtMediatekOptionsTest, OptionBundleOverrides) {
   LrtDestroyMediatekOptions(options);
 }
 
+TEST(LrtMediatekOptionsTest, BoostHint) {
+  LrtMediatekOptions* options;
+  LITERT_ASSERT_OK(LrtCreateMediatekOptions(&options));
+
+  int32_t boost_hint;
+  EXPECT_EQ(LrtSetMediatekOptionsBoostHint(nullptr, 50),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtGetMediatekOptionsBoostHint(nullptr, &boost_hint),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtGetMediatekOptionsBoostHint(options, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+
+  LITERT_ASSERT_OK(LrtGetMediatekOptionsBoostHint(options, &boost_hint));
+  EXPECT_EQ(boost_hint, 100);
+
+  // Unset boost_hint must be omitted from the serialized TOML payload.
+  {
+    const char* identifier;
+    void* payload = nullptr;
+    void (*payload_deleter)(void*);
+    LITERT_ASSERT_OK(LrtGetOpaqueMediatekOptionsData(
+        options, &identifier, &payload, &payload_deleter));
+    EXPECT_FALSE(absl::StrContains(static_cast<const char*>(payload),
+                                   "boost_hint"));
+    payload_deleter(payload);
+  }
+
+  EXPECT_EQ(LrtSetMediatekOptionsBoostHint(options, -1),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtSetMediatekOptionsBoostHint(options, 101),
+            kLiteRtStatusErrorInvalidArgument);
+
+  LITERT_ASSERT_OK(LrtSetMediatekOptionsBoostHint(options, 0));
+  LITERT_ASSERT_OK(LrtGetMediatekOptionsBoostHint(options, &boost_hint));
+  EXPECT_EQ(boost_hint, 0);
+
+  LITERT_ASSERT_OK(LrtSetMediatekOptionsBoostHint(options, 50));
+  LITERT_ASSERT_OK(LrtGetMediatekOptionsBoostHint(options, &boost_hint));
+  EXPECT_EQ(boost_hint, 50);
+
+  LrtMediatekOptions* parsed;
+  SerializeAndParse(options, &parsed);
+  int32_t parsed_boost_hint;
+  LITERT_ASSERT_OK(LrtGetMediatekOptionsBoostHint(parsed, &parsed_boost_hint));
+  EXPECT_EQ(parsed_boost_hint, 50);
+
+  // Invalid TOML values (out-of-range, negative, 64-bit truncation, non-int)
+  // must fail parsing.
+  for (const char* bad_toml : {"boost_hint = 150\n", "boost_hint = -1\n",
+                               "boost_hint = 4294967346\n",
+                               "boost_hint = \"abc\"\n"}) {
+    LrtMediatekOptions* invalid_parsed = nullptr;
+    EXPECT_NE(LrtCreateMediatekOptionsFromToml(bad_toml, &invalid_parsed),
+              kLiteRtStatusOk)
+        << bad_toml;
+    EXPECT_EQ(invalid_parsed, nullptr);
+  }
+
+  LrtDestroyMediatekOptions(parsed);
+  LrtDestroyMediatekOptions(options);
+}
+
 TEST(LrtMediatekOptionsTest, GetOpaqueDataPopulated) {
   LrtMediatekOptions* options;
   LITERT_ASSERT_OK(LrtCreateMediatekOptions(&options));
@@ -414,6 +477,12 @@ TEST(MediatekOptionsTest, CppWrapper) {
   EXPECT_EQ(options.GetOptionBundleDecode(), "decode-bundle");
   options.SetOptionBundlePrefill("prefill-bundle");
   EXPECT_EQ(options.GetOptionBundlePrefill(), "prefill-bundle");
+
+  EXPECT_EQ(options.GetBoostHint(), 100);
+  LITERT_ASSERT_OK(options.SetBoostHint(25));
+  EXPECT_EQ(options.GetBoostHint(), 25);
+  EXPECT_FALSE(options.SetBoostHint(101).HasValue());
+  EXPECT_EQ(options.GetBoostHint(), 25);
 }
 
 }  // namespace

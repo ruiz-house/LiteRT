@@ -14,6 +14,8 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_C_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_C_OPTIONS_LITERT_MEDIATEK_OPTIONS_H_
 
+#include <stdint.h>
+
 #include "litert/c/litert_common.h"
 
 #ifdef __cplusplus
@@ -207,6 +209,21 @@ LiteRtStatus LrtSetMediatekOptionsAotCompilationOptions(
 
 LiteRtStatus LrtGetMediatekOptionsAotCompilationOptions(
     const LrtMediatekOptions* options, const char** aot_compilation_options);
+
+// DISPATCH OPTIONS ////////////////////////////////////////////////////////////
+
+// boost_hint ------------------------------------------------------------------
+// Per-invocation NPU execution boost hint in [0, 100] passed to
+// `NeuronExecution_setBoostHint`. 0 requests the lowest frequency (power
+// saving) and 100 requests the highest frequency. Defaults to 100.
+// Note: requires the model to be compiled with `sustained_speed` (the default)
+// or `low_power`; models compiled with `turbo_boost` or `fast_single_answer`
+// clamp the boost hint to 100 in NeuronAdapter.
+LiteRtStatus LrtSetMediatekOptionsBoostHint(LrtMediatekOptions* options,
+                                            int32_t boost_hint);
+
+LiteRtStatus LrtGetMediatekOptionsBoostHint(const LrtMediatekOptions* options,
+                                            int32_t* boost_hint);
 
 #ifdef __cplusplus
 

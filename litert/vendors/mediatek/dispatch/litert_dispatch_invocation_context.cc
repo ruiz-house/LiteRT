@@ -18,16 +18,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/c/litert_options.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
+#include "litert/c/options/litert_mediatek_options.h"
+#include "litert/cc/internal/litert_context_wrapper.h"
+#include "litert/cc/internal/litert_options_wrapper.h"
 #include "litert/cc/litert_expected.h"
+#include "litert/cc/litert_macros.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/mediatek/dispatch/file_backed_pages.h"
 #include "litert/vendors/mediatek/dispatch/litert_dispatch_device_context.h"
@@ -342,8 +349,21 @@ LiteRtDispatchInvocationContextT::Create(
     return execution.Error();
   }
 
+  int32_t applied_preference = kUnsetPreference;
+  if (neuron_adapter_api.api().execution_set_preference != nullptr) {
+    if (neuron_adapter_api.api().execution_set_preference(
+            execution->get(), NEURON_PREFER_SUSTAINED_SPEED) ==
+        NEURON_NO_ERROR) {
+      applied_preference = NEURON_PREFER_SUSTAINED_SPEED;
+    } else {
+      LITERT_LOG(LITERT_WARNING,
+                 "NeuronExecution_setPreference failed during creation; "
+                 "continuing with compiled preference");
+    }
+  }
+
   if (neuron_adapter_api.api().execution_set_boost_hint(
-          execution->get(), 100) != NEURON_NO_ERROR) {
+          execution->get(), kDefaultBoostHint) != NEURON_NO_ERROR) {
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
                          "Failed to set execution boost hint");
   }
@@ -357,7 +377,8 @@ LiteRtDispatchInvocationContextT::Create(
 
   return Ptr(new LiteRtDispatchInvocationContextT(
       neuron_adapter_api, device_context, model.release(),
-      compilation.release(), execution->release(), num_inputs, num_outputs));
+      compilation.release(), execution->release(), num_inputs, num_outputs,
+      applied_preference));
 }
 
 LiteRtDispatchInvocationContextT::~LiteRtDispatchInvocationContextT() {
@@ -592,9 +613,121 @@ Expected<void> LiteRtDispatchInvocationContextT::DetachOutput(
   return {};
 }
 
-Expected<void> LiteRtDispatchInvocationContextT::Invoke() {
-  if (neuron_adapter_api_.api().execution_compute(execution_) !=
+Expected<void> LiteRtDispatchInvocationContextT::SetOptions(
+    LiteRtOptions options) {
+  if (options == nullptr || device_context_->runtime_context() == nullptr) {
+    last_options_payload_.clear();
+    has_last_options_payload_ = false;
+    target_boost_ = kDefaultBoostHint;
+    return {};
+  }
+
+  litert::internal::OptionsWrapper internal_options(
+      litert::internal::ContextWrapper(device_context_->runtime_context()),
+      options);
+  auto payload_data = internal_options.FindOpaqueOptionsData("mediatek");
+  if (!payload_data || payload_data.Value() == nullptr) {
+    last_options_payload_.clear();
+    has_last_options_payload_ = false;
+    target_boost_ = kDefaultBoostHint;
+    return {};
+  }
+
+  absl::string_view payload_view(
+      reinterpret_cast<const char*>(payload_data.Value()));
+  if (has_last_options_payload_ && payload_view == last_options_payload_) {
+    return {};
+  }
+
+  LrtMediatekOptions* mediatek_opts = nullptr;
+  LiteRtStatus status =
+      LrtCreateMediatekOptionsFromToml(payload_view.data(), &mediatek_opts);
+  if (status != kLiteRtStatusOk) {
+    return Error(status, "Failed to parse MediaTek run options");
+  }
+  int32_t boost_hint = kDefaultBoostHint;
+  status = LrtGetMediatekOptionsBoostHint(mediatek_opts, &boost_hint);
+  LrtDestroyMediatekOptions(mediatek_opts);
+  if (status != kLiteRtStatusOk) {
+    return Error(status, "Failed to get MediaTek boost hint");
+  }
+
+  last_options_payload_.assign(payload_view.data(), payload_view.size());
+  has_last_options_payload_ = true;
+  target_boost_ = static_cast<uint8_t>(boost_hint);
+  return {};
+}
+
+Expected<void> LiteRtDispatchInvocationContextT::ApplyBoostHint() {
+  const auto& api = neuron_adapter_api_.api();
+  const int32_t desired_pref = (target_boost_ == 0)
+                                   ? NEURON_PREFER_LOW_POWER
+                                   : NEURON_PREFER_SUSTAINED_SPEED;
+  uint8_t desired_boost = target_boost_;
+  if (use_alternate_boost_war_) {
+    desired_boost = (applied_boost_ == target_boost_)
+                        ? AlternateBoostHint(target_boost_)
+                        : target_boost_;
+  }
+
+  const bool pref_changed = (api.execution_set_preference != nullptr &&
+                             applied_preference_ != kUnsetPreference &&
+                             desired_pref != applied_preference_);
+  if (!pref_changed && desired_boost == applied_boost_) {
+    return {};
+  }
+
+  if (pref_changed) {
+    // Must precede execution_set_boost_hint because
+    // NeuronExecution_setPreference resets internal boostValue in USDK.
+    if (api.execution_set_preference(execution_, desired_pref) ==
+        NEURON_NO_ERROR) {
+      applied_preference_ = desired_pref;
+    } else {
+      LITERT_LOG(LITERT_WARNING,
+                 "NeuronExecution_setPreference(%d) failed; continuing with "
+                 "boost hint update",
+                 desired_pref);
+    }
+  }
+
+  if (api.execution_set_boost_hint(execution_, desired_boost) !=
       NEURON_NO_ERROR) {
+    return Error(kLiteRtStatusErrorRuntimeFailure,
+                 "Failed to set execution boost hint");
+  }
+
+  if (!use_alternate_boost_war_ &&
+      (desired_boost != applied_boost_ || pref_changed)) {
+    LITERT_LOG(LITERT_INFO,
+               "Updated MediaTek execution boost hint: %u -> %u (pref=%d)",
+               static_cast<unsigned>(applied_boost_),
+               static_cast<unsigned>(desired_boost), applied_preference_);
+  }
+
+  applied_boost_ = desired_boost;
+  has_boost_changed_ = true;
+  return {};
+}
+
+Expected<void> LiteRtDispatchInvocationContextT::Invoke() {
+  LITERT_RETURN_IF_ERROR(ApplyBoostHint());
+  int status = neuron_adapter_api_.api().execution_compute(execution_);
+  if (status == NEURON_OP_FAILED && has_boost_changed_ &&
+      !use_alternate_boost_war_) {
+    // On older retail libapuwareapusys_v2.mtk.so builds, changing the boost
+    // hint leaves a stale session-scoped ext_id that fails subsequent computes
+    // with NEURON_OP_FAILED (b/574537353). Latch MTK's alternating boost-hint
+    // workaround and retry once so fixed builds incur zero overhead.
+    LITERT_LOG(LITERT_WARNING,
+               "NeuronExecution_compute returned NEURON_OP_FAILED after boost "
+               "hint change (stale apuware ext_id cache, b/574537353); "
+               "enabling alternating boost hint workaround and retrying");
+    use_alternate_boost_war_ = true;
+    LITERT_RETURN_IF_ERROR(ApplyBoostHint());
+    status = neuron_adapter_api_.api().execution_compute(execution_);
+  }
+  if (status != NEURON_NO_ERROR) {
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
                          "Failed to execute network");
   }

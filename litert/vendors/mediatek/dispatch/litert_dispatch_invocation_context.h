@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "neuron/api/NeuronAdapter.h"
@@ -27,6 +28,7 @@
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/c/litert_options.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/vendors/c/litert_dispatch.h"
@@ -66,11 +68,30 @@ class LiteRtDispatchInvocationContextT {
   litert::Expected<void> SetSchedulingInfo(
       const LiteRtSchedulingInfo* scheduling_info);
 
+  // Applies per-run options (from `CompiledModel::Run(..., run_options)`).
+  // Honors MediaTek `boost_hint` ([0, 100]); latched here and applied right
+  // before the next compute. Passing `nullptr` (or options without a MediaTek
+  // payload) restores the default boost hint (100).
+  litert::Expected<void> SetOptions(LiteRtOptions options);
+
   const LiteRtSchedulingInfo* GetSchedulingInfo() const {
     return scheduling_info_.has_value() ? &scheduling_info_.value() : nullptr;
   }
 
  private:
+  static constexpr uint8_t kDefaultBoostHint = 100;
+  static constexpr int32_t kUnsetPreference = -1;
+
+  static uint8_t AlternateBoostHint(uint8_t target) {
+    return (target == kDefaultBoostHint)
+               ? static_cast<uint8_t>(kDefaultBoostHint - 1)
+               : static_cast<uint8_t>(target + 1);
+  }
+
+  // Applies `target_boost_` (and execution preference when available) in-place
+  // to `execution_` if changed.
+  litert::Expected<void> ApplyBoostHint();
+
   class IoRequirementsBuilder {
    public:
     IoRequirementsBuilder(size_t buffer_size,
@@ -88,14 +109,15 @@ class LiteRtDispatchInvocationContextT {
       const litert::mediatek::NeuronAdapterApi& neuron_adapter_api,
       LiteRtDispatchDeviceContext device_context, NeuronModel* model,
       NeuronCompilation* compilation, NeuronExecution* execution,
-      int num_inputs, int num_outputs)
+      int num_inputs, int num_outputs, int32_t applied_preference)
       : neuron_adapter_api_(neuron_adapter_api),
         device_context_(device_context),
         model_(model),
         compilation_(compilation),
         execution_(execution),
         input_requirements_builders_(num_inputs),
-        output_requirements_builders_(num_outputs) {}
+        output_requirements_builders_(num_outputs),
+        applied_preference_(applied_preference) {}
 
   const litert::mediatek::NeuronAdapterApi& neuron_adapter_api_;
   LiteRtDispatchDeviceContext device_context_;
@@ -107,6 +129,17 @@ class LiteRtDispatchInvocationContextT {
   std::vector<std::unique_ptr<IoRequirementsBuilder>>
       output_requirements_builders_;
   std::optional<LiteRtSchedulingInfo> scheduling_info_;
+
+  // Cached MediaTek TOML payload for debouncing repeated per-run SetOptions().
+  std::string last_options_payload_;
+  bool has_last_options_payload_ = false;
+  // Boost hint ([0, 100]) requested for the next compute and last applied to
+  // `execution_`.
+  uint8_t target_boost_ = kDefaultBoostHint;
+  uint8_t applied_boost_ = kDefaultBoostHint;
+  int32_t applied_preference_ = kUnsetPreference;
+  bool has_boost_changed_ = false;
+  bool use_alternate_boost_war_ = false;
 };
 
 #endif  // ODML_LITERT_LITERT_VENDORS_MEDIATEK_DISPATCH_LITERT_DISPATCH_INVOCATION_CONTEXT_H_
