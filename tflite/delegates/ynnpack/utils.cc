@@ -950,11 +950,16 @@ TfLiteStatus DefineYnnStencil(TfLiteContext* context, ynn_subgraph_t subgraph,
   return kTfLiteOk;
 }
 
-flexbuffers::Map GetFlexBufferMap(const NodeInfo& node) {
-  if (node.builtin_code == kTfLiteBuiltinStablehloComposite &&
-      node.builtin_data != nullptr) {
+namespace {
+
+flexbuffers::Map GetFlexBufferMapImpl(int builtin_code,
+                                      const void* builtin_data,
+                                      const void* custom_initial_data,
+                                      int custom_initial_data_size) {
+  if (builtin_code == kTfLiteBuiltinStablehloComposite &&
+      builtin_data != nullptr) {
     const auto* composite_params =
-        static_cast<const TfLiteStablehloCompositeParams*>(node.builtin_data);
+        static_cast<const TfLiteStablehloCompositeParams*>(builtin_data);
     if (composite_params->attributes != nullptr &&
         composite_params->attributes_size > 0) {
       return flexbuffers::GetRoot(composite_params->attributes,
@@ -962,14 +967,31 @@ flexbuffers::Map GetFlexBufferMap(const NodeInfo& node) {
           .AsMap();
     }
   }
-  if (node.custom_initial_data != nullptr &&
-      node.custom_initial_data_size > 0) {
+  if (custom_initial_data != nullptr && custom_initial_data_size > 0) {
     return flexbuffers::GetRoot(
-               reinterpret_cast<const uint8_t*>(node.custom_initial_data),
-               node.custom_initial_data_size)
+               reinterpret_cast<const uint8_t*>(custom_initial_data),
+               custom_initial_data_size)
         .AsMap();
   }
   return flexbuffers::Map::EmptyMap();
+}
+
+}  // namespace
+
+flexbuffers::Map GetFlexBufferMap(const NodeInfo& node) {
+  return GetFlexBufferMapImpl(node.builtin_code, node.builtin_data,
+                              node.custom_initial_data,
+                              node.custom_initial_data_size);
+}
+
+flexbuffers::Map GetFlexBufferMap(const TfLiteRegistration* registration,
+                                  const TfLiteNode* node) {
+  if (registration == nullptr || node == nullptr) {
+    return flexbuffers::Map::EmptyMap();
+  }
+  return GetFlexBufferMapImpl(registration->builtin_code, node->builtin_data,
+                              node->custom_initial_data,
+                              node->custom_initial_data_size);
 }
 
 // Find a dummy input we can use for a particular runtime_bmm op. Often, many

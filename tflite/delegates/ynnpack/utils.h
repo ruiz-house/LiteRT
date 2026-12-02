@@ -39,6 +39,8 @@ enum class CompositeOpType {
   kRuntimeBmm,
   kSdpa,
   kMoe,
+  kGatedDeltaBlock,
+  kGatedDeltaUpdate,
 };
 
 struct NodeInfo {
@@ -97,6 +99,8 @@ TfLiteFusedActivation GetFusedActivation(const TfLiteRegistration* registration,
 // Returns the custom/composite op attributes of `node` as a flexbuffer map, or
 // an empty map if there are none.
 flexbuffers::Map GetFlexBufferMap(const NodeInfo& node);
+flexbuffers::Map GetFlexBufferMap(const TfLiteRegistration* registration,
+                                  const TfLiteNode* node);
 
 // Find a dummy input we can use for a particular runtime_bmm op. Often, many
 // runtime_bmm ops use the same params tensor, which can share a dummy input.
