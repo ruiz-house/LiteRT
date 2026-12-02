@@ -606,12 +606,12 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI Expected<CompiledResult> CompilerPlugin::Compile(
 
 namespace {
 
-LiteRtStatus PartitionSubgraph(
+Expected<void> PartitionSubgraph(
     std::vector<LiteRtOpWithPartitionIndex> selected_ops,
     LiteRtSubgraphT& subgraph, std::vector<LiteRtOp>& res_ops,
     LiteRtModelT& model,
     const LiteRtCompilerOptionsPartitionStrategy& partition_strategy_option,
-    size_t max_partitions = 0) {
+    size_t max_partitions = 0, bool reject_partial_compilation = false) {
   // Pick partition strategy based on compiler options.
   std::vector<std::vector<LiteRtOp>> (*partition_strategy_func)(
       const std::vector<LiteRtOpWithPartitionIndex>&, LiteRtSubgraph) = nullptr;
@@ -628,15 +628,40 @@ LiteRtStatus PartitionSubgraph(
     default:
       LITERT_LOG(LITERT_ERROR, "Unknown partition strategy: %d",
                  static_cast<int>(partition_strategy_option));
-      return kLiteRtStatusErrorInvalidArgument;
+      return Unexpected(kLiteRtStatusErrorInvalidArgument);
   }
   LITERT_LOG(LITERT_INFO, "Partition strategy: %d",
              static_cast<int>(partition_strategy_option));
 
+  if (reject_partial_compilation) {
+    absl::flat_hash_set<const LiteRtOpT*> selected_op_set;
+    for (const auto& [op, _] : selected_ops) {
+      selected_op_set.insert(op);
+    }
+    size_t unselected_ops = 0;
+    for (const LiteRtOp op : subgraph.Ops()) {
+      if (selected_op_set.contains(op)) {
+        continue;
+      }
+      auto info = GetOptionsAs<CompositeOptions>(op);
+      if (info && info->name == CompositeOptions::kNpuCall) {
+        continue;
+      }
+      ++unselected_ops;
+    }
+    if (unselected_ops > 0) {
+      std::string msg = absl::StrCat(
+          "Partial compilation rejected: ", unselected_ops, " of ",
+          subgraph.Ops().size(), " ops were not selected for compilation.");
+      LITERT_LOG(LITERT_ERROR, "%s", msg.c_str());
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure, std::move(msg));
+    }
+  }
+
   // Group selected ops into connected islands.
   auto islands = partition_strategy_func(selected_ops, &subgraph);
   if (islands.empty()) {
-    return kLiteRtStatusOk;
+    return {};
   }
 
   if (max_partitions > 0 && islands.size() > max_partitions) {
@@ -644,7 +669,7 @@ LiteRtStatus PartitionSubgraph(
                "Partitioning yielded %lu NPU islands, which exceeds the "
                "maximum allowed (%lu).",
                islands.size(), max_partitions);
-    return kLiteRtStatusErrorRuntimeFailure;
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure);
   }
 
   // For each connected island, slice into new subgraph and replace use with
@@ -656,7 +681,7 @@ LiteRtStatus PartitionSubgraph(
     res_ops.push_back(dispatch_op);
   }
 
-  return kLiteRtStatusOk;
+  return {};
 }
 
 }  // namespace
@@ -744,10 +769,12 @@ Expected<PartitionResult> PartitionModel(
   LiteRtCompilerOptionsPartitionStrategy strategy =
       kLiteRtCompilerOptionsPartitionStrategyDefault;
   size_t max_partitions = 0;
+  bool reject_partial_compilation = false;
   if (auto compiler_options = compiler_plugin.CompilerOptions();
       compiler_options.HasValue()) {
     strategy = compiler_options->partition_strategy;
     max_partitions = compiler_options->max_partitions;
+    reject_partial_compilation = compiler_options->reject_partial_compilation;
   } else if (compiler_options.Error().Status() != kLiteRtStatusErrorNotFound) {
     return compiler_options.Error();
   }
@@ -821,6 +848,9 @@ Expected<PartitionResult> PartitionModel(
       // Re-do partitioning only if inlining happened.
       selected_ops->clear();
       selected_ops = compiler_plugin.Partition(subgraph, soc_model);
+      if (!selected_ops) {
+        return selected_ops.Error();
+      }
 
       // Re-shield odml.cpu_call from being selected by the plugin.
       selected_ops->erase(
@@ -849,9 +879,9 @@ Expected<PartitionResult> PartitionModel(
     auto num_ops = subgraph->Ops().size();
 
     auto num_partitions = dispatch_ops.size();
-    LITERT_RETURN_IF_ERROR(PartitionSubgraph(std::move(*selected_ops),
-                                             *subgraph, dispatch_ops, model,
-                                             strategy, max_partitions));
+    LITERT_RETURN_IF_ERROR(PartitionSubgraph(
+        std::move(*selected_ops), *subgraph, dispatch_ops, model, strategy,
+        max_partitions, reject_partial_compilation));
     num_partitions = dispatch_ops.size() - num_partitions;
     LITERT_LOG(LITERT_INFO,
                "Partitioned subgraph<%d>, selected %lu "
