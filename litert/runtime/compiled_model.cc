@@ -1199,9 +1199,14 @@ Expected<void> LiteRtCompiledModelT::InitializeModel(
     litert::internal::KeepModelBufferReadOnlyUntilWritten(
         litert::internal::GetTflFlatbuffer(model).Buf().Data());
   }
+  // Replacing magic numbers may write to the FlatBuffer, whose bytes then
+  // differ from those of the file it is mapped from.
+  [[maybe_unused]] bool model_buffer_modified = false;
 #if !defined(LITERT_NO_BUILTIN_OPS)
-  LITERT_RETURN_IF_ERROR(
+  LITERT_ASSIGN_OR_RETURN(
+      const int num_magic_number_updates,
       litert::internal::ReplaceMagicNumbersIfAny(env, model));
+  model_buffer_modified = num_magic_number_updates > 0;
 #endif  // !defined(LITERT_NO_BUILTIN_OPS)
 
   if (auto source_path = model.SourcePath()) {
@@ -1241,8 +1246,8 @@ Expected<void> LiteRtCompiledModelT::InitializeModel(
             ResolveExternalWeightsForCompilation(model, options, env));
       }
 #endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
-      Expected<bool> maybe_initialized_model =
-          ApplyPluginsWithCaching(model, hw_accelerators, *options, env);
+      Expected<bool> maybe_initialized_model = ApplyPluginsWithCaching(
+          model, hw_accelerators, *options, env, model_buffer_modified);
       if (!maybe_initialized_model.HasValue()) {
         return maybe_initialized_model.Error();
       }
@@ -2106,7 +2111,8 @@ Expected<void> PrepareExternalWeightsForJit(
 
 Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
     LiteRtModelT& model, LiteRtHwAcceleratorSet hw_accelerators,
-    LiteRtOptionsT& options, LiteRtEnvironmentT& env) {
+    LiteRtOptionsT& options, LiteRtEnvironmentT& env,
+    bool model_buffer_modified) {
   LITERT_PERFETTO_TRACE_EVENT("CompiledModel Graph Conversion");
   bool need_reserialization = false;
   // Whether `model` was pruned to `options.selected_signature_keys`.
@@ -2150,8 +2156,14 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
   // 'kLiteRtEnvOptionTagCompilerPluginLibraryDir'), and we loaded the plugins
   // successfully, we can try to load the model from the cache.
   if (compilation_cache_.has_value()) {
+    // Identifying a file-backed model by its file, rather than by hashing all
+    // of its bytes, keeps a cache hit from reading the whole (uncompiled)
+    // model into memory.
+    using ContentHashMode = litert::internal::CompilationCache::ContentHashMode;
     auto maybe_cache_key = litert::internal::CompilationCache::TryGetModelHash(
-        model, &options, maybe_compiled_plugins);
+        model, &options, maybe_compiled_plugins,
+        model_buffer_modified ? ContentHashMode::kBufferBytes
+                              : ContentHashMode::kFileIdentityIfMapped);
     if (maybe_cache_key.HasValue()) {
       cache_key = maybe_cache_key.Value();
       if (TryLoadingFromCache(cache_key.value(), model_name)) {

@@ -48,6 +48,19 @@ class CompilationCache {
     uint64_t config_hash;
   };
 
+  // How the content of a model is identified in its cache key.
+  enum class ContentHashMode {
+    // Hashes the bytes of the model's FlatBuffer.
+    kBufferBytes,
+    // If the model's FlatBuffer is mapped from a file, hashes the identity of
+    // the file (device, inode, size, modification and status change times)
+    // and the mapped range instead of the bytes, so that a cache hit does not
+    // read, and fault into memory, all the weights of the model. Falls back to
+    // kBufferBytes otherwise, and always on Windows. Use only if the mapped
+    // FlatBuffer was not modified in memory.
+    kFileIdentityIfMapped,
+  };
+
   struct CacheEntry {
     std::string path;
     size_t size;
@@ -64,23 +77,26 @@ class CompilationCache {
 
   // Returns the hash associated with the provided 'model'. The hash is
   // computed as the combined 'std::hash' of the following properties:
-  // - the serialized model buffer
+  // - the model content, as selected by 'content_hash_mode'
   // - the options used to compile the model
   // - the compiler plugin information
   // - TODO(b/414861277): Take runtime shapes into account
   // - TODO(b/414861277): Take opaque vendor options into account
   static Expected<CacheKey> GetModelHash(
       const LiteRtModelT& model, const LiteRtOptionsT& options,
-      const CompilerPluginInfo& compiler_plugin_info);
+      const CompilerPluginInfo& compiler_plugin_info,
+      ContentHashMode content_hash_mode = ContentHashMode::kBufferBytes);
   static Expected<CacheKey> GetModelHash(
       const LiteRtModelT& model, const LiteRtOptionsT& options,
-      const std::vector<CompilerPluginInfo>& compiler_plugin_infos);
+      const std::vector<CompilerPluginInfo>& compiler_plugin_infos,
+      ContentHashMode content_hash_mode = ContentHashMode::kBufferBytes);
   // Returns the hash of the model, with respect to the given options and
   // compiler plugins.
   static litert::Expected<CacheKey> TryGetModelHash(
       LiteRtModelT& model, LiteRtOptions options,
       litert::Expected<std::vector<litert::internal::CompilerPlugin>>&
-          compiler_plugins);
+          compiler_plugins,
+      ContentHashMode content_hash_mode);
 
   // Saves the provided 'model' in the cache, associated with the 'cache_key'.
   // The overload taking a 'model_buffer' assumes the caller already

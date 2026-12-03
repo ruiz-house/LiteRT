@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <functional>
 #include <optional>
 #include <string>
@@ -26,6 +27,10 @@
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif  // __ANDROID__
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif  // !defined(_WIN32)
 
 #include <algorithm>
 
@@ -46,6 +51,7 @@
 #include "litert/core/model/model_load.h"
 #include "litert/core/options.h"
 #include "litert/core/util/flatbuffer_tools.h"
+#include "tflite/converter/allocation.h"
 
 namespace litert::internal {
 
@@ -144,6 +150,56 @@ Expected<uint64_t> GetHash(const LiteRtModelT& model) {
   const uint64_t model_hash = hasher(tfl_buf_str);
   return model_hash;
 }
+
+// Returns the hash of the identity of the file that the FlatBuffer of `model`
+// is mapped from, or nullopt if it is not mapped from a file. Rewriting the
+// file changes its inode or its status change time, which (unlike the
+// modification time) cannot be set back.
+std::optional<uint64_t> GetMappedFileHash(const LiteRtModelT& model) {
+#if defined(_WIN32)
+  return std::nullopt;
+#else
+  const tflite::Allocation* allocation =
+      litert::internal::GetTflFlatbuffer(model).FlatbufferModel().allocation();
+  if (allocation == nullptr ||
+      allocation->type() != tflite::Allocation::Type::kMMap) {
+    return std::nullopt;
+  }
+  const auto& mapping = static_cast<const tflite::MMAPAllocation&>(*allocation);
+  struct stat file_stat;
+  if (mapping.fd() < 0 || fstat(mapping.fd(), &file_stat) != 0) {
+    return std::nullopt;
+  }
+#if defined(__APPLE__)
+  const timespec& mtime = file_stat.st_mtimespec;
+  const timespec& ctime = file_stat.st_ctimespec;
+#else
+  const timespec& mtime = file_stat.st_mtim;
+  const timespec& ctime = file_stat.st_ctim;
+#endif  // defined(__APPLE__)
+  const size_t offset_in_file =
+      mapping.mmapped_buffer_offset_in_file() +
+      (static_cast<const char*>(mapping.base()) -
+       static_cast<const char*>(mapping.mmapped_buffer()));
+  uint64_t hash = 0;
+  HashCombine(hash, file_stat.st_dev, file_stat.st_ino, file_stat.st_size,
+              mtime.tv_sec, mtime.tv_nsec, ctime.tv_sec, ctime.tv_nsec,
+              offset_in_file, mapping.bytes());
+  return hash;
+#endif  // defined(_WIN32)
+}
+
+Expected<uint64_t> GetHash(
+    const LiteRtModelT& model,
+    CompilationCache::ContentHashMode content_hash_mode) {
+  if (content_hash_mode ==
+      CompilationCache::ContentHashMode::kFileIdentityIfMapped) {
+    if (std::optional<uint64_t> file_hash = GetMappedFileHash(model)) {
+      return *file_hash;
+    }
+  }
+  return GetHash(model);
+}
 }  // namespace
 
 Expected<CompilationCache> CompilationCache::Create(
@@ -157,14 +213,16 @@ Expected<CompilationCache> CompilationCache::Create(
 
 Expected<CompilationCache::CacheKey> CompilationCache::GetModelHash(
     const LiteRtModelT& model, const LiteRtOptionsT& options,
-    const CompilerPluginInfo& compiler_plugin_info) {
+    const CompilerPluginInfo& compiler_plugin_info,
+    ContentHashMode content_hash_mode) {
   std::vector<CompilerPluginInfo> compiler_plugin_infos{compiler_plugin_info};
-  return GetModelHash(model, options, compiler_plugin_infos);
+  return GetModelHash(model, options, compiler_plugin_infos, content_hash_mode);
 }
 
 Expected<CompilationCache::CacheKey> CompilationCache::GetModelHash(
     const LiteRtModelT& model, const LiteRtOptionsT& options,
-    const std::vector<CompilerPluginInfo>& compiler_plugin_infos) {
+    const std::vector<CompilerPluginInfo>& compiler_plugin_infos,
+    ContentHashMode content_hash_mode) {
   uint64_t config_hash = 0;
   for (const auto& compiler_plugin_info : compiler_plugin_infos) {
     HashCombine(config_hash, GetHash(compiler_plugin_info));
@@ -177,7 +235,8 @@ Expected<CompilationCache::CacheKey> CompilationCache::GetModelHash(
   }
 #endif  // __ANDROID__
 
-  LITERT_ASSIGN_OR_RETURN(uint64_t content_hash, GetHash(model));
+  LITERT_ASSIGN_OR_RETURN(uint64_t content_hash,
+                          GetHash(model, content_hash_mode));
   HashCombine(config_hash, GetHash(options));
 
   return CacheKey{.content_hash = content_hash, .config_hash = config_hash};
@@ -185,7 +244,8 @@ Expected<CompilationCache::CacheKey> CompilationCache::GetModelHash(
 
 litert::Expected<CompilationCache::CacheKey> CompilationCache::TryGetModelHash(
     LiteRtModelT& model, LiteRtOptions options,
-    Expected<std::vector<litert::internal::CompilerPlugin>>& compiler_plugins) {
+    Expected<std::vector<litert::internal::CompilerPlugin>>& compiler_plugins,
+    ContentHashMode content_hash_mode) {
   if (!compiler_plugins) {
     return compiler_plugins.Error();
   }
@@ -194,7 +254,7 @@ litert::Expected<CompilationCache::CacheKey> CompilationCache::TryGetModelHash(
           compiler_plugin_infos,
       GetPluginInfo(compiler_plugins.Value()));
   return litert::internal::CompilationCache::GetModelHash(
-      model, *options, compiler_plugin_infos);
+      model, *options, compiler_plugin_infos, content_hash_mode);
 }
 
 Expected<void> CompilationCache::SaveModel(const LiteRtModelT& model,

@@ -523,10 +523,12 @@ class LiteRtCompiledModelT {
 #if !defined(LITERT_DISABLE_NPU)
   // Applies the plugins to the model and caches the compiled model if
   // compilation caching is enabled. Returns true if the compiled model is
-  // initialized from the plugins, false otherwise.
+  // initialized from the plugins, false otherwise. `model_buffer_modified`
+  // tells whether the FlatBuffer of `model` was written to after loading.
   litert::Expected<bool> ApplyPluginsWithCaching(
       LiteRtModelT& model, LiteRtHwAcceleratorSet hw_accelerators,
-      LiteRtOptionsT& options, LiteRtEnvironmentT& env);
+      LiteRtOptionsT& options, LiteRtEnvironmentT& env,
+      bool model_buffer_modified);
 
   // Takes ownership of `serialized` and builds the FlatBuffer model from it.
   litert::Expected<void> SetSerializedModel(
